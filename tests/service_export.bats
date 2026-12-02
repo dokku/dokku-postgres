@@ -54,6 +54,27 @@ teardown() {
   assert_contains "${output}" "readuser"
 }
 
+@test "($PLUGIN_COMMAND_PREFIX:export) all-databases dump includes role definitions" {
+  sql l l -c "CREATE ROLE appuser;"
+
+  dokku "$PLUGIN_COMMAND_PREFIX:export" l --all-databases >"$BATS_TMPDIR/export.dump"
+  [[ -s "$BATS_TMPDIR/export.dump" ]]
+
+  # the dump is plain SQL; grep it directly for the role creation statement
+  run grep "appuser" "$BATS_TMPDIR/export.dump"
+  assert_success
+}
+
+@test "($PLUGIN_COMMAND_PREFIX:export) all-databases dump includes role memberships" {
+  sql l l -c "CREATE ROLE grouprole; CREATE ROLE memberrole; GRANT grouprole TO memberrole;"
+
+  dokku "$PLUGIN_COMMAND_PREFIX:export" l --all-databases >"$BATS_TMPDIR/export.dump"
+  [[ -s "$BATS_TMPDIR/export.dump" ]]
+
+  run grep "grouprole" "$BATS_TMPDIR/export.dump"
+  assert_success
+}
+
 @test "($PLUGIN_COMMAND_PREFIX:export) success without SSH_TTY" {
   unset SSH_TTY
   run dokku "$PLUGIN_COMMAND_PREFIX:export" l

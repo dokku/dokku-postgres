@@ -102,6 +102,30 @@ probe() {
   assert_output "readuser"
 }
 
+@test "($PLUGIN_COMMAND_PREFIX:import) all-databases round trip preserves roles and ownership" {
+  dokku "$PLUGIN_COMMAND_PREFIX:create" new_service
+
+  sql l l -c "CREATE ROLE appuser; CREATE TABLE owned_by_app (id int); ALTER TABLE owned_by_app OWNER TO appuser;"
+
+  # all-databases export carries role definitions, so the role does not need
+  # to be pre-created in the target — that is the whole point of this path
+  dokku "$PLUGIN_COMMAND_PREFIX:export" l --all-databases >"$BATS_TMPDIR/export.dump"
+  [[ -s "$BATS_TMPDIR/export.dump" ]]
+
+  run dokku "$PLUGIN_COMMAND_PREFIX:import" new_service --all-databases <"$BATS_TMPDIR/export.dump"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+
+  # the import should have created appuser itself
+  run sql new_service new_service -c "SELECT rolname FROM pg_roles WHERE rolname = 'appuser';"
+  assert_output "appuser"
+
+  # the table should be owned by appuser in the imported database
+  run sql new_service l -c "SELECT tableowner FROM pg_tables WHERE tablename = 'owned_by_app';"
+  assert_output "appuser"
+}
+
 @test "($PLUGIN_COMMAND_PREFIX:import) round trip" {
   dokku "$PLUGIN_COMMAND_PREFIX:create" new_service
 
