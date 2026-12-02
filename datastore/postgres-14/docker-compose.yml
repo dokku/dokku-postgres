@@ -278,9 +278,10 @@ x-dokku:
 
     # the dump is replayed from the maintenance database, which pg_dumpall
     # drops and makes again from whichever database it last connected to. The
-    # superuser it is replayed as already exists and cannot be dropped, so the
-    # two statements that would try are left out of the roles at the top of the
-    # dump, before its first \connect and so before any of its rows.
+    # superuser it is replayed as already exists and cannot be dropped, and its
+    # password is managed by the service rather than the dump, so the statements
+    # that would create, drop, or set its password are left out of the roles at
+    # the top of the dump, before its first \connect and so before any of its rows.
     #
     # an image may make template databases of its own when the cluster is
     # first made, as postgis does with template_postgis, and a template cannot
@@ -322,6 +323,7 @@ x-dokku:
           awk -v user=postgres '
             /^\\connect / { connected = 1 }
             !connected && ($0 == "CREATE ROLE " user ";" || $0 == "DROP ROLE IF EXISTS " user ";") { next }
+            !connected && ($0 ~ ("^ALTER ROLE " user " ")) && /PASSWORD/ { next }
             { print }
           ' | psql -h localhost -U postgres -w -q -v ON_ERROR_STOP=1 -d postgres >/dev/null || status=$?
           if [ -n "$timescaledb" ]; then
@@ -484,7 +486,7 @@ x-dokku:
 
     export:
       extra_args: true
-      exec: ["pg_dump", "-Fc", "--no-acl", "--no-owner", "-h", "localhost", "-U", "postgres", "-w", "{{ .Database }}"]
+      exec: ["pg_dump", "-Fc", "-h", "localhost", "-U", "postgres", "-w", "{{ .Database }}"]
       env:
         PGPASSWORD: "{{ .Secret.password }}"
 
@@ -496,8 +498,10 @@ x-dokku:
       # again from template0 with the encoding and locale it had, the way reset
       # makes it, and marked as restoring until it is loaded, which keeps the
       # timescaledb background workers from writing into its catalog while the
-      # dump copies it back. The databases are owned by postgres, as the dump
-      # carries no owners. The locale columns are read through the row as json,
+      # dump copies it back. Roles other than postgres and the pg_* system
+      # roles are created before the databases, so that object ownership
+      # survives the import. Each database is owned by the role that owned it.
+      # The locale columns are read through the row as json,
       # since each major names them differently and fourteen has none of them:
       # a column one major lacks reads as null rather than failing the query.
       # Every postgres definition carries the same text, which a test holds
@@ -514,6 +518,30 @@ x-dokku:
             sql() {
               psql -h localhost -U postgres -w -qtAX -v ON_ERROR_STOP=1 -d template1 "$@"
             }
+            sql <<'SQL'
+            SELECT format('CREATE ROLE IF NOT EXISTS %I;', rolname)
+                || format(' ALTER ROLE %I WITH', rolname)
+                || CASE WHEN rolsuper THEN ' SUPERUSER' ELSE ' NOSUPERUSER' END
+                || CASE WHEN rolinherit THEN ' INHERIT' ELSE ' NOINHERIT' END
+                || CASE WHEN rolcreaterole THEN ' CREATEROLE' ELSE ' NOCREATEROLE' END
+                || CASE WHEN rolcreatedb THEN ' CREATEDB' ELSE ' NOCREATEDB' END
+                || CASE WHEN rolcanlogin THEN ' LOGIN' ELSE ' NOLOGIN' END
+                || CASE WHEN rolreplication THEN ' REPLICATION' ELSE ' NOREPLICATION' END
+                || CASE WHEN rolbypassrls THEN ' BYPASSRLS' ELSE ' NOBYPASSRLS' END
+                || ';'
+              FROM pg_authid
+             WHERE rolname NOT IN ('postgres') AND rolname NOT LIKE 'pg_%'
+             ORDER BY rolname;
+            SQL
+            sql <<'SQL'
+            SELECT format('GRANT %I TO %I;', r.rolname, m.rolname)
+              FROM pg_auth_members am
+              JOIN pg_authid r ON r.oid = am.roleid
+              JOIN pg_authid m ON m.oid = am.member
+             WHERE r.rolname NOT LIKE 'pg_%' AND m.rolname NOT LIKE 'pg_%'
+               AND r.rolname != 'postgres' AND m.rolname != 'postgres'
+             ORDER BY r.rolname, m.rolname;
+            SQL
             databases="$(sql -v "own=$own" <<'SQL'
             SELECT datname FROM pg_database
              WHERE NOT datistemplate AND (datname <> 'postgres' OR datname = :'own')
@@ -523,8 +551,8 @@ x-dokku:
             printf '%s\n' "$databases" | while IFS= read -r database; do
               sql -v "database=$database" <<'SQL'
             SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE);', datname) || chr(10)
-                || format('CREATE DATABASE %I TEMPLATE template0 ENCODING %L LC_COLLATE %L LC_CTYPE %L',
-                          datname, pg_encoding_to_char(encoding), datcollate, datctype)
+                || format('CREATE DATABASE %I OWNER %I TEMPLATE template0 ENCODING %L LC_COLLATE %L LC_CTYPE %L',
+                          datname, pg_get_userbyid(d.datdba), pg_encoding_to_char(encoding), datcollate, datctype)
                 || CASE fields ->> 'datlocprovider'
                      WHEN 'i' THEN format(' LOCALE_PROVIDER icu ICU_LOCALE %L', coalesce(fields ->> 'datlocale', fields ->> 'daticulocale'))
                        || CASE WHEN fields ->> 'daticurules' IS NULL THEN '' ELSE format(' ICU_RULES %L', fields ->> 'daticurules') END
@@ -536,7 +564,7 @@ x-dokku:
                 || format('\connect %I', datname)
               FROM pg_database d, to_jsonb(d) AS fields WHERE datname = :'database';
             SQL
-              pg_dump -Fp --no-acl --no-owner -h localhost -U postgres -w "$@" "$database"
+              pg_dump -Fp -h localhost -U postgres -w "$@" "$database"
               sql -v "database=$database" <<'SQL'
             SELECT format('ALTER DATABASE %I RESET timescaledb.restoring;', datname) || chr(10)
                 || 'SELECT pg_catalog.format(''SELECT %I.timescaledb_post_restore();'', n.nspname)'
@@ -553,16 +581,19 @@ x-dokku:
     import:
       extra_args: true
       stdin: true
-      exec: ["pg_restore", "-h", "localhost", "-cO", "--if-exists", "-d", "{{ .Database }}", "-U", "postgres", "-w"]
+      exec: ["pg_restore", "-h", "localhost", "-c", "--if-exists", "-d", "{{ .Database }}", "-U", "postgres", "-w"]
       env:
         PGPASSWORD: "{{ .Secret.password }}"
 
       # a dump of every database, which drops and makes each database in it
       # again, so it is loaded from template1 rather than from any database it
-      # might drop. A load that stops part way leaves a database it made marked
-      # as restoring, where timescaledb runs no background workers, so the mark
-      # is cleared whether the load worked or not. Every postgres definition
-      # carries the same text, which a test holds them to.
+      # might drop. Any line that would set the postgres role's password is
+      # removed before it reaches psql, since the service manages that password
+      # and an import that overwrites it breaks every linked app. A load that
+      # stops part way leaves a database it made marked as restoring, where
+      # timescaledb runs no background workers, so the mark is cleared whether
+      # the load worked or not. Every postgres definition carries the same text,
+      # which a test holds them to.
       all_databases:
         extra_args: true
         stdin: true
@@ -571,7 +602,8 @@ x-dokku:
           - -c
           - |
             status=0
-            psql -X -q -o /dev/null -v ON_ERROR_STOP=1 -h localhost -U postgres -w -d template1 "$@" || status=$?
+            awk '/^\\connect /{c=1} !c&&/^ALTER ROLE postgres /&&/PASSWORD/{next} {print}' |
+              psql -X -q -o /dev/null -v ON_ERROR_STOP=1 -h localhost -U postgres -w -d template1 "$@" || status=$?
             psql -X -q -o /dev/null -v ON_ERROR_STOP=1 -h localhost -U postgres -w -d template1 <<'SQL' || exit $?
             SELECT format('ALTER DATABASE %I RESET timescaledb.restoring', d.datname)
               FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase

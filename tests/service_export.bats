@@ -7,6 +7,7 @@ setup() {
 
 teardown() {
   dokku "$PLUGIN_COMMAND_PREFIX:destroy" l -f
+  rm -f "$BATS_TMPDIR/export.dump"
 }
 
 @test "($PLUGIN_COMMAND_PREFIX:export) error when there are no arguments" {
@@ -28,6 +29,29 @@ teardown() {
   echo "output: $output"
   echo "status: $status"
   assert_exit_status 0
+}
+
+@test "($PLUGIN_COMMAND_PREFIX:export) dump includes table ownership" {
+  sql l l -c "CREATE ROLE appuser; CREATE TABLE owned_by_app (id int); ALTER TABLE owned_by_app OWNER TO appuser;"
+
+  dokku "$PLUGIN_COMMAND_PREFIX:export" l >"$BATS_TMPDIR/export.dump"
+  [[ -s "$BATS_TMPDIR/export.dump" ]]
+
+  # pg_restore -f - converts the custom-format dump to plain SQL without
+  # connecting to any database; the owner name must appear because --no-owner
+  # is no longer passed to pg_dump
+  run docker container exec -i "dokku.$PLUGIN_COMMAND_PREFIX.l" pg_restore -f - <"$BATS_TMPDIR/export.dump"
+  assert_contains "${output}" "appuser"
+}
+
+@test "($PLUGIN_COMMAND_PREFIX:export) dump includes grants" {
+  sql l l -c "CREATE ROLE readuser; CREATE TABLE grant_test (id int); GRANT SELECT ON grant_test TO readuser;"
+
+  dokku "$PLUGIN_COMMAND_PREFIX:export" l >"$BATS_TMPDIR/export.dump"
+  [[ -s "$BATS_TMPDIR/export.dump" ]]
+
+  run docker container exec -i "dokku.$PLUGIN_COMMAND_PREFIX.l" pg_restore -f - <"$BATS_TMPDIR/export.dump"
+  assert_contains "${output}" "readuser"
 }
 
 @test "($PLUGIN_COMMAND_PREFIX:export) success without SSH_TTY" {

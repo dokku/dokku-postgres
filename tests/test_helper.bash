@@ -88,6 +88,18 @@ assert_not_contains() {
   fi
 }
 
+# sql runs psql as the postgres superuser inside the named service's container.
+# Usage: sql <service> <database> [psql-args...]
+sql() {
+  local service="$1" database="$2"
+  shift 2
+  local password
+  password="$(sudo cat "$PLUGIN_DATA_ROOT/$service/PASSWORD")"
+  docker container exec --env "PGPASSWORD=$password" -i \
+    "dokku.$PLUGIN_COMMAND_PREFIX.$service" \
+    psql -qtAX -h localhost -U postgres -d "$database" "$@"
+}
+
 # ShellCheck doesn't know about $output from Bats
 # shellcheck disable=SC2154
 assert_output() {

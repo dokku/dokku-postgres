@@ -61,6 +61,47 @@ probe() {
   assert_failure
 }
 
+@test "($PLUGIN_COMMAND_PREFIX:import) round trip preserves table ownership" {
+  dokku "$PLUGIN_COMMAND_PREFIX:create" new_service
+
+  # create a role and a table owned by it in the source service
+  sql l l -c "CREATE ROLE appuser;"
+  sql l l -c "CREATE TABLE owned_by_app (id int); ALTER TABLE owned_by_app OWNER TO appuser;"
+
+  # single-database dumps carry object ownership but not global role definitions,
+  # so the role must exist in the target cluster before the import runs
+  sql new_service new_service -c "CREATE ROLE appuser;"
+
+  dokku "$PLUGIN_COMMAND_PREFIX:export" l >"$BATS_TMPDIR/export.dump"
+  [[ -s "$BATS_TMPDIR/export.dump" ]]
+
+  run dokku "$PLUGIN_COMMAND_PREFIX:import" new_service <"$BATS_TMPDIR/export.dump"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+
+  run sql new_service new_service -c "SELECT tableowner FROM pg_tables WHERE tablename = 'owned_by_app';"
+  assert_output "appuser"
+}
+
+@test "($PLUGIN_COMMAND_PREFIX:import) round trip preserves grants" {
+  dokku "$PLUGIN_COMMAND_PREFIX:create" new_service
+
+  sql l l -c "CREATE ROLE readuser; CREATE TABLE grant_test (id int); GRANT SELECT ON grant_test TO readuser;"
+  sql new_service new_service -c "CREATE ROLE readuser;"
+
+  dokku "$PLUGIN_COMMAND_PREFIX:export" l >"$BATS_TMPDIR/export.dump"
+  [[ -s "$BATS_TMPDIR/export.dump" ]]
+
+  run dokku "$PLUGIN_COMMAND_PREFIX:import" new_service <"$BATS_TMPDIR/export.dump"
+  echo "output: $output"
+  echo "status: $status"
+  assert_success
+
+  run sql new_service new_service -c "SELECT grantee FROM information_schema.role_table_grants WHERE table_name = 'grant_test' AND privilege_type = 'SELECT' AND grantee = 'readuser';"
+  assert_output "readuser"
+}
+
 @test "($PLUGIN_COMMAND_PREFIX:import) round trip" {
   dokku "$PLUGIN_COMMAND_PREFIX:create" new_service
 
