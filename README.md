@@ -129,7 +129,7 @@ These images each have definitions of their own, one per major version, so a ser
 ```shell
 dokku postgres:create lollipop --image pgvector/pgvector --image-version 0.8.7-pg19
 dokku postgres:create lollipop --image postgis/postgis --image-version 18-3.7
-dokku postgres:create lollipop --image timescale/timescaledb --image-version 2.32.0-pg18
+dokku postgres:create lollipop --image timescale/timescaledb --image-version 2.32.1-pg18
 ```
 
 The definition a service runs on decides where its data is mounted, and is otherwise worked out from the image and version. An image whose tags do not carry the major version can name one outright, and --image and --image-version are laid over the image and version it ships. The definitions are: postgres-14, postgres-15, postgres-16, postgres-17, postgres-18, postgres-19, postgres-pgvector-pg17, postgres-pgvector-pg18, postgres-pgvector-pg19, postgres-postgis-pg17, postgres-postgis-pg18, postgres-timescaledb-pg17, postgres-timescaledb-pg18.
@@ -2362,6 +2362,21 @@ They are only read when the data directory is first made, so changing the custom
 dokku postgres:export lollipop > lollipop.dump
 dokku postgres:create lollipop-utf8 --custom-env "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=C"
 dokku postgres:import lollipop-utf8 < lollipop.dump
+```
+
+### Keeping owners and grants in an export
+
+An export names the role that owns each object and the roles granted it, and an import restores both when the service has every role the dump names. When it lacks any, everything in the dump is owned by postgres and the grants are left out, so create the roles before importing into another service. An export of every database also holds the roles themselves, and an import of it makes the ones the service lacks, with the passwords they had:
+
+```shell
+dokku postgres:export lollipop --all-databases > all.dump
+dokku postgres:import lollipop --all-databases < all.dump
+```
+
+A role the service already has is left as it is, and the postgres role is never in the dump. The dump holds password hashes, so keep it as safe as the service itself. To leave the owners and grants out of an import of a single database, pass `-O` and `-x` to `pg_restore`:
+
+```shell
+dokku postgres:import lollipop -- -O -x < lollipop.dump
 ```
 
 ### Upgrading across a major version

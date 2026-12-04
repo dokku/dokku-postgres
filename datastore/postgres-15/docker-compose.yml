@@ -503,6 +503,20 @@ x-dokku:
         dokku {{.Command "create"}} lollipop-utf8 --custom-env "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=C"
         dokku {{.Command "import"}} lollipop-utf8 < lollipop.dump
 
+    # what becomes of the roles other than postgres, which an operator who made
+    # some would otherwise only find out from a restored service
+    - title: Keeping owners and grants in an export
+      body: |
+        an export names the role that owns each object and the roles granted it, and an import restores both when the service has every role the dump names.
+        when it lacks any, everything in the dump is owned by postgres and the grants are left out, so create the roles before importing into another service.
+        an export of every database also holds the roles themselves, and an import of it makes the ones the service lacks, with the passwords they had:
+        dokku {{.Command "export"}} lollipop --all-databases > all.dump
+        dokku {{.Command "import"}} lollipop --all-databases < all.dump
+        a role the service already has is left as it is, and the postgres role is never in the dump.
+        the dump holds password hashes, so keep it as safe as the service itself.
+        to leave the owners and grants out of an import of a single database, pass '-O' and '-x' to 'pg_restore':
+        dokku {{.Command "import"}} lollipop -- -O -x < lollipop.dump
+
     # what an upgrade across a major version does with the data, which is not
     # something the upgrade command's own documentation can say for every
     # datastore
@@ -530,24 +544,29 @@ x-dokku:
 
     export:
       extra_args: true
-      exec: ["pg_dump", "-Fc", "--no-acl", "--no-owner", "-h", "localhost", "-U", "postgres", "-w", "{{ .Database }}"]
+      exec: ["pg_dump", "-Fc", "-h", "localhost", "-U", "postgres", "-w", "{{ .Database }}"]
       env:
         PGPASSWORD: "{{ .Secret.password }}"
 
       # every database but the templates, and the maintenance database unless
       # it is the service's own, as plain sql that psql loads. pg_dumpall is
-      # not used because it dumps the roles too, and loading them would set the
-      # postgres password to the one the dump was taken with, leaving every
-      # linked app holding the wrong one. Each database is dropped and made
-      # again from template0 with the encoding and locale it had, the way reset
-      # makes it, and marked as restoring until it is loaded, which keeps the
-      # timescaledb background workers from writing into its catalog while the
-      # dump copies it back. The databases are owned by postgres, as the dump
-      # carries no owners. The locale columns are read through the row as json,
-      # since each major names them differently and fourteen has none of them:
-      # a column one major lacks reads as null rather than failing the query.
-      # Every postgres definition carries the same text, which a test holds
-      # them to.
+      # not used because loading its roles would set the postgres password to
+      # the one the dump was taken with, leaving every linked app holding the
+      # wrong one. The other roles are in the dump, so that what they own and
+      # were granted is kept, and only the ones the service it is loaded into
+      # lacks are made. \gexec reads every statement before it runs the first,
+      # so a role that was already there is not given memberships either. The
+      # membership options sixteen added are read through the row as json, as
+      # the locale columns are. Each database is dropped and made again from
+      # template0 with the encoding and locale it had, the way reset makes it,
+      # and marked as restoring until it is loaded, which keeps the timescaledb
+      # background workers from writing into its catalog while the dump copies
+      # it back. What is granted on the database itself is written here, since
+      # pg_dump only writes it when it makes the database. The locale columns
+      # are read through the row as json, since each major names them
+      # differently and fourteen has none of them: a column one major lacks
+      # reads as null rather than failing the query. Every postgres definition
+      # carries the same text, which a test holds them to.
       all_databases:
         extra_args: true
         exec:
@@ -560,6 +579,39 @@ x-dokku:
             sql() {
               psql -h localhost -U postgres -w -qtAX -v ON_ERROR_STOP=1 -d template1 "$@"
             }
+            sql <<'SQL'
+            SELECT 'SELECT statement FROM (VALUES '
+                || string_agg(format('(%s, %L, %L)', step, name, statement), ', ' ORDER BY step, name, statement)
+                || ') AS made (step, name, statement) WHERE NOT EXISTS'
+                || ' (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = made.name) ORDER BY step, name \gexec'
+              FROM (
+                SELECT 1 AS step, rolname AS name, format('CREATE ROLE %I WITH', rolname)
+                    || CASE WHEN rolsuper THEN ' SUPERUSER' ELSE ' NOSUPERUSER' END
+                    || CASE WHEN rolinherit THEN ' INHERIT' ELSE ' NOINHERIT' END
+                    || CASE WHEN rolcreaterole THEN ' CREATEROLE' ELSE ' NOCREATEROLE' END
+                    || CASE WHEN rolcreatedb THEN ' CREATEDB' ELSE ' NOCREATEDB' END
+                    || CASE WHEN rolcanlogin THEN ' LOGIN' ELSE ' NOLOGIN' END
+                    || CASE WHEN rolreplication THEN ' REPLICATION' ELSE ' NOREPLICATION' END
+                    || CASE WHEN rolbypassrls THEN ' BYPASSRLS' ELSE ' NOBYPASSRLS' END
+                    || format(' CONNECTION LIMIT %s PASSWORD %L', rolconnlimit, rolpassword)
+                    || CASE WHEN rolvaliduntil IS NULL THEN '' ELSE format(' VALID UNTIL %L', rolvaliduntil) END AS statement
+                  FROM pg_authid WHERE rolname <> 'postgres' AND rolname !~ '^pg_'
+                UNION ALL
+                SELECT 2, member, format('GRANT %I TO %I', role, member)
+                    || CASE WHEN inherits IS NOT NULL THEN format(' WITH ADMIN %s, INHERIT %s, SET %s', admin::text, inherits::text, sets::text)
+                            WHEN admin THEN ' WITH ADMIN OPTION'
+                            ELSE ''
+                       END
+                  FROM (
+                    SELECT r.rolname AS role, u.rolname AS member, bool_or(m.admin_option) AS admin,
+                           bool_or((to_jsonb(m) ->> 'inherit_option')::boolean) AS inherits,
+                           bool_or((to_jsonb(m) ->> 'set_option')::boolean) AS sets
+                      FROM pg_auth_members m JOIN pg_authid r ON r.oid = m.roleid JOIN pg_authid u ON u.oid = m.member
+                     WHERE u.rolname <> 'postgres' AND u.rolname !~ '^pg_'
+                     GROUP BY r.rolname, u.rolname
+                  ) AS memberships
+              ) AS roles;
+            SQL
             databases="$(sql -v "own=$own" <<'SQL'
             SELECT datname FROM pg_database
              WHERE NOT datistemplate AND (datname <> 'postgres' OR datname = :'own')
@@ -569,8 +621,8 @@ x-dokku:
             printf '%s\n' "$databases" | while IFS= read -r database; do
               sql -v "database=$database" <<'SQL'
             SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE);', datname) || chr(10)
-                || format('CREATE DATABASE %I TEMPLATE template0 ENCODING %L LC_COLLATE %L LC_CTYPE %L',
-                          datname, pg_encoding_to_char(encoding), datcollate, datctype)
+                || format('CREATE DATABASE %I OWNER %I TEMPLATE template0 ENCODING %L LC_COLLATE %L LC_CTYPE %L',
+                          datname, pg_get_userbyid(datdba), pg_encoding_to_char(encoding), datcollate, datctype)
                 || CASE fields ->> 'datlocprovider'
                      WHEN 'i' THEN format(' LOCALE_PROVIDER icu ICU_LOCALE %L', coalesce(fields ->> 'datlocale', fields ->> 'daticulocale'))
                        || CASE WHEN fields ->> 'daticurules' IS NULL THEN '' ELSE format(' ICU_RULES %L', fields ->> 'daticurules') END
@@ -578,11 +630,17 @@ x-dokku:
                      WHEN 'c' THEN ' LOCALE_PROVIDER libc'
                      ELSE ''
                    END || ';' || chr(10)
+                || CASE WHEN datacl IS NULL THEN '' ELSE format('REVOKE ALL ON DATABASE %I FROM PUBLIC;', datname) || chr(10)
+                     || coalesce((SELECT string_agg(format('GRANT %s ON DATABASE %I TO %s', privilege_type, datname,
+                                                           CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(grantee)) END)
+                                      || CASE WHEN is_grantable THEN ' WITH GRANT OPTION;' ELSE ';' END || chr(10), '')
+                                    FROM aclexplode(datacl)), '')
+                   END
                 || format('ALTER DATABASE %I SET timescaledb.restoring = %L;', datname, 'on') || chr(10)
                 || format('\connect %I', datname)
               FROM pg_database d, to_jsonb(d) AS fields WHERE datname = :'database';
             SQL
-              pg_dump -Fp --no-acl --no-owner -h localhost -U postgres -w "$@" "$database"
+              pg_dump -Fp -h localhost -U postgres -w "$@" "$database"
               sql -v "database=$database" <<'SQL'
             SELECT format('ALTER DATABASE %I RESET timescaledb.restoring;', datname) || chr(10)
                 || 'SELECT pg_catalog.format(''SELECT %I.timescaledb_post_restore();'', n.nspname)'
@@ -596,10 +654,49 @@ x-dokku:
         env:
           PGPASSWORD: "{{ .Secret.password }}"
 
+    # the dump names the roles that own what is in it and were granted it, but
+    # does not hold them. They are restored when the service has every one of
+    # them. When it lacks any, as it does for a dump taken from another server,
+    # everything is owned by postgres and the grants are left out, since
+    # pg_restore fails on a role that does not exist. The dump is kept in a file
+    # while it is loaded, as it is read once for its roles and again to restore
+    # it. A role misread as missing only means the owners are left out. Every
+    # postgres definition checks the roles with the same text, which a test
+    # holds them to.
     import:
       extra_args: true
       stdin: true
-      exec: ["pg_restore", "-h", "localhost", "-cO", "--if-exists", "-d", "{{ .Database }}", "-U", "postgres", "-w"]
+      exec:
+        - sh
+        - -c
+        - |
+          set -e
+          database="$1"
+          shift
+          dump="$(mktemp)"
+          trap 'rm -f "$dump"' EXIT
+          trap 'exit 1' HUP INT TERM
+          cat >"$dump"
+          contents="$(pg_restore -l "$dump")"
+          roles="$(psql -h localhost -U postgres -w -qtAX -v ON_ERROR_STOP=1 -d template1 -c 'SELECT rolname FROM pg_roles')"
+          missing="$({
+            printf '%s\n' "$contents" | sed -n 's/^[0-9][0-9]*; .* \([^ ][^ ]*\)$/\1/p'
+            pg_restore -s -f - "$dump" | sed -n \
+              -e 's/ WITH GRANT OPTION;$/;/' \
+              -e 's/^GRANT .* TO \(.*\);$/\1/p' \
+              -e 's/^REVOKE .* FROM \(.*\);$/\1/p' \
+              -e 's/^ALTER DEFAULT PRIVILEGES .* TO \(.*\);$/\1/p' \
+              -e 's/^ALTER DEFAULT PRIVILEGES .* FROM \(.*\);$/\1/p' \
+              -e 's/^SET SESSION AUTHORIZATION \(.*\);$/\1/p'
+          } | sed 's/^"\(.*\)"$/\1/' | sort -u | grep -vxF -e PUBLIC -e "$roles" || true)"
+          if [ -n "$missing" ]; then
+            echo "the dump names roles the service does not have, so everything in it is owned by postgres and its grants are left out:" >&2
+            printf '%s\n' "$missing" >&2
+            set -- -O -x "$@"
+          fi
+          pg_restore -h localhost -c --if-exists -d "$database" -U postgres -w "$@" "$dump"
+        - dokku-postgres-import
+        - "{{ .Database }}"
       env:
         PGPASSWORD: "{{ .Secret.password }}"
 
