@@ -88,6 +88,7 @@ flags:
 - `-c|--config-options <string>`: extra arguments for the process the service container runs, not docker flags; use mount for mounts
 - `-C|--custom-env <string>`: semi-colon delimited environment variables to start the service with
 - `--definition <string>`: the definition to run the service on, instead of the one its image and version resolve to
+- `--enabled-plugins <string>`: a comma-separated list of the plugins the datastore runs, or all for every plugin its image ships, for datastores that choose their plugins (default: the datastore's default list)
 - `-i|--image <string>`: the image name to start the service with
 - `-I|--image-version <string>`: the image version to start the service with
 - `-N|--initial-network <string>`: the initial network to attach the service to
@@ -127,9 +128,9 @@ dokku postgres:create lollipop --image <image> --image-version <version>
 These images each have definitions of their own, one per major version, so a service on one is placed by the major its tag carries and has a version to fall back on.
 
 ```shell
-dokku postgres:create lollipop --image pgvector/pgvector --image-version 0.8.7-pg19
+dokku postgres:create lollipop --image pgvector/pgvector --image-version 1.0.0-pg19
 dokku postgres:create lollipop --image postgis/postgis --image-version 18-3.7
-dokku postgres:create lollipop --image timescale/timescaledb --image-version 2.32.1-pg18
+dokku postgres:create lollipop --image timescale/timescaledb --image-version 2.32.3-pg18
 ```
 
 The definition a service runs on decides where its data is mounted, and is otherwise worked out from the image and version. An image whose tags do not carry the major version can name one outright, and --image and --image-version are laid over the image and version it ships. The definitions are: postgres-14, postgres-15, postgres-16, postgres-17, postgres-18, postgres-19, postgres-pgvector-pg17, postgres-pgvector-pg18, postgres-pgvector-pg19, postgres-postgis-pg17, postgres-postgis-pg18, postgres-timescaledb-pg17, postgres-timescaledb-pg18.
@@ -257,6 +258,7 @@ flags:
 - `--databases`: show the databases an app can be linked to in the service, space separated
 - `--definition`: show the definition the service was created with
 - `--dsn`: show the service DSN
+- `--enabled-plugins`: show the plugins the service runs, all when it runs every plugin its image ships
 - `--export-args`: show the extra arguments every export of the service is run with
 - `--expose-host`: show the host the exposed DSN names
 - `--expose-mode`: show whether exposed ports are published through an ambassador or directly by the service container
@@ -1405,6 +1407,7 @@ flags:
 
 - `-c|--config-options <string>`: extra arguments for the process the service container runs, not docker flags; use mount for mounts
 - `-C|--custom-env <string>`: semi-colon delimited environment variables to start the service with
+- `--enabled-plugins <string>`: a comma-separated list of the plugins the datastore runs, or all for every plugin its image ships (default: the source's)
 - `-i|--image <string>`: the image name to start the service with (default: the source's)
 - `-I|--image-version <string>`: the image version to start the service with (default: the source's)
 - `-N|--initial-network <string>`: the initial network to attach the service to

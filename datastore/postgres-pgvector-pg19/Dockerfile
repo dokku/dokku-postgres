@@ -1,1 +1,1 @@
-FROM pgvector/pgvector:0.8.7-pg19
+FROM pgvector/pgvector:1.0.0-pg19
