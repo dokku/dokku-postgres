@@ -1,1 +1,1 @@
-FROM timescale/timescaledb:2.32.1-pg17
+FROM timescale/timescaledb:2.32.3-pg17
