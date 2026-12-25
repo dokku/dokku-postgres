@@ -246,9 +246,10 @@ x-dokku:
       #
       # made in the plain postgres image rather than the service's, because
       # the timescaledb image ships no openssl. Any postgres image would do;
-      # this one is kept to the tag the postgres-18 definition pins, which a
-      # test holds it to, so a host running both pulls one image rather than two
-      image: postgres:18.7
+      # this one is the image the postgres-18 definition pins, named by
+      # definition rather than by tag so that it moves with that one's and a
+      # host running both pulls one image rather than two
+      image_from: postgres-18
       user: "0"
       entrypoint: ""
       volumes:
